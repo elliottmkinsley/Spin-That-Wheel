@@ -66,6 +66,14 @@ export const RULES: Rule[] = [
     test: (q) => /^(it|its|they|them|their|he|his|she|her|this one|these)\b/i.test(q),
   },
   {
+    // Quiz show clues lean on the category card on screen, so "this planet"
+    // made sense there and is unanswerable once the question stands alone.
+    id: 'dangling-this',
+    why: 'points at "this" something the player was never shown',
+    test: (q) =>
+      /\b(this|these)\b/i.test(q) && !/\bth(is|ese) (year|day|month|week|time|many|much)\b/i.test(q),
+  },
+  {
     id: 'lowercase-start',
     why: 'starts lowercase, which looks like truncated text',
     test: (q) => /^[a-z]/.test(q),

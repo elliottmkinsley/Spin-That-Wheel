@@ -15,7 +15,8 @@
     "questions:naturalize": "tsx scripts/naturalize-questions.ts",
     "questions:harvest": "tsx scripts/harvest-jeopardy.ts",
     "questions:purge": "tsx scripts/purge-cache.ts",
-    "questions:prune": "tsx scripts/prune-flagged.ts"
+    "questions:prune": "tsx scripts/prune-flagged.ts",
+    "questions:reroute": "tsx scripts/reroute-questions.ts"
   },
   "dependencies": {
     "react": "^19.2.8",
