@@ -1,4 +1,4 @@
-import type { GameSettings, Phase, Player, WheelSlice } from '../types'
+import type { GameSettings, Phase, Player, RoundEntry, WheelSlice } from '../types'
 
 export interface GameState {
   phase: Phase
@@ -9,6 +9,7 @@ export interface GameState {
   currentPlayerIndex: number
   currentSlice: WheelSlice | null
   lastRoundPoints: number
+  lastRoundLog: RoundEntry[]
 }
 
 export const initialState: GameState = {
@@ -20,6 +21,7 @@ export const initialState: GameState = {
   currentPlayerIndex: 0,
   currentSlice: null,
   lastRoundPoints: 0,
+  lastRoundLog: [],
 }
 
 export type GameAction =
@@ -28,7 +30,7 @@ export type GameAction =
   | { type: 'WHEEL_LANDED'; slice: WheelSlice }
   | { type: 'PASS_TO_READER' }
   | { type: 'BEGIN_TRIVIA' }
-  | { type: 'END_ROUND'; points: number }
+  | { type: 'END_ROUND'; points: number; log: RoundEntry[] }
   | { type: 'NEXT_TURN' }
   | { type: 'PLAY_AGAIN' }
   | { type: 'EXIT_TO_MENU' }
@@ -45,6 +47,7 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
         currentPlayerIndex: 0,
         currentSlice: null,
         lastRoundPoints: 0,
+        lastRoundLog: [],
       }
 
     case 'BEGIN_SPIN':
@@ -67,7 +70,13 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
       const players = state.players.map((p, i) =>
         i === state.currentPlayerIndex ? { ...p, score: p.score + action.points } : p,
       )
-      return { ...state, players, lastRoundPoints: action.points, phase: 'roundResult' }
+      return {
+        ...state,
+        players,
+        lastRoundPoints: action.points,
+        lastRoundLog: action.log,
+        phase: 'roundResult',
+      }
     }
 
     case 'NEXT_TURN': {

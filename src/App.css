@@ -709,9 +709,36 @@ h2 {
 
 .trivia-score {
   position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
   color: var(--text-dim);
   font-size: 0.95rem;
   flex-shrink: 0;
+}
+
+.undo-btn {
+  flex-shrink: 0;
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: var(--surface-strong);
+  border: 1px solid var(--surface-border);
+  color: var(--text);
+  font-size: 0.85rem;
+  font-weight: 700;
+  transition:
+    transform 0.12s ease,
+    opacity 0.15s ease;
+}
+
+.undo-btn:active:not(:disabled) {
+  transform: scale(0.92);
+}
+
+.undo-btn:disabled {
+  opacity: 0.3;
+  cursor: default;
 }
 
 .trivia-score strong {
@@ -874,6 +901,135 @@ h2 {
   display: inline-block;
   color: var(--accent);
   animation: score-bump 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+/* The recap can run long, so the result screen stops centring once it opens
+   and lets the list scroll inside itself, keeping the next-player button in
+   reach without scrolling the page. */
+.result-screen {
+  justify-content: center;
+}
+
+.recap {
+  width: 100%;
+  text-align: left;
+  background: var(--surface);
+  border: 1px solid var(--surface-border);
+  border-radius: 16px;
+  overflow: hidden;
+}
+
+.recap-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 16px;
+  background: none;
+  color: var(--text);
+  font-size: 0.95rem;
+  font-weight: 700;
+  text-align: left;
+}
+
+.recap-tally {
+  display: block;
+  margin-top: 3px;
+  color: var(--text-dim);
+  font-size: 0.8rem;
+  font-weight: 500;
+}
+
+.recap-chevron {
+  color: var(--text-dim);
+  font-size: 1.1rem;
+  transition: transform 0.22s ease;
+}
+
+.recap-chevron.up {
+  transform: rotate(180deg);
+}
+
+.recap-list {
+  list-style: none;
+  max-height: 42vh;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  border-top: 1px solid var(--surface-border);
+  animation: recap-open 0.24s ease;
+}
+
+@keyframes recap-open {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+}
+
+.recap-item {
+  display: flex;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  border-left: 3px solid transparent;
+}
+
+.recap-item:last-child {
+  border-bottom: none;
+}
+
+.recap-item.right {
+  border-left-color: var(--green);
+}
+
+.recap-item.wrong {
+  border-left-color: var(--red);
+}
+
+.recap-item.skip {
+  border-left-color: var(--text-dim);
+}
+
+.recap-mark {
+  flex-shrink: 0;
+  width: 22px;
+  font-size: 1rem;
+  font-weight: 900;
+  line-height: 1.45;
+}
+
+.recap-item.right .recap-mark {
+  color: var(--green);
+}
+
+.recap-item.wrong .recap-mark {
+  color: var(--red);
+}
+
+.recap-item.skip .recap-mark {
+  color: var(--text-dim);
+}
+
+.recap-body {
+  min-width: 0;
+}
+
+.recap-q {
+  font-size: 0.88rem;
+  line-height: 1.45;
+}
+
+.recap-n {
+  color: var(--text-dim);
+  font-weight: 700;
+}
+
+.recap-a {
+  margin-top: 3px;
+  color: var(--accent);
+  font-size: 0.88rem;
+  font-weight: 700;
 }
 
 /* ---------- Scoreboard ---------- */

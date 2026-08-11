@@ -102,6 +102,11 @@ export class QuestionQueue {
     return q
   }
 
+  /** Return an unjudged question to the front of the line, for undo. */
+  pushFront(question: Question): void {
+    this.queue.unshift(question)
+  }
+
   topUpFromLocal(): void {
     this.append(grabBagQuestions(this.difficulty, 30))
   }

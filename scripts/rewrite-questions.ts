@@ -101,6 +101,8 @@ const CONCURRENCY = Number(arg('concurrency', String(provider.concurrency)))
 const SOURCE = arg('source', 'both')! // bank | harvest | both | review
 const DRY = flag('dry')
 const DEBUG = flag('debug')
+/** Add rescued questions to the bank instead of rebuilding it from scratch. */
+const MERGE = flag('merge')
 let debugged = false
 const MAX_WORDS = 16
 
@@ -625,11 +627,20 @@ if (reviewQueue.length) {
   console.log(`\n${merged.length} questions waiting in ${REVIEW}`)
 }
 
-/* Rebuild every category from the cached decisions. */
+/* Rebuild every category from the cached decisions. In merge mode the bank is
+   kept as it stands and only newly rescued questions are added, which is what
+   a recovery pass wants: it works from the original clues, so rebuilding from
+   scratch would throw away every question already rewritten. */
 const byCategory = new Map<string, LocalCategory>()
-for (const cat of bank.categories) byCategory.set(cat.id, { ...cat, questions: [] })
+for (const cat of bank.categories) {
+  byCategory.set(cat.id, { ...cat, questions: MERGE ? [...cat.questions] : [] })
+}
 
 const seen = new Set<string>()
+if (MERGE) {
+  for (const cat of bank.categories) for (const q of cat.questions) seen.add(normalizeText(q.q))
+}
+
 let kept = 0
 let removed = 0
 for (const job of jobs) {
@@ -641,7 +652,7 @@ for (const job of jobs) {
   if (!decided) {
     // A requeued job with no fresh decision never got its retry, so it keeps
     // the rejection it already had rather than falling back to raw clue text.
-    if (job.problem) {
+    if (job.problem || MERGE) {
       removed++
       continue
     }
@@ -652,6 +663,13 @@ for (const job of jobs) {
   } else {
     final = { q: decided.q!, a: decided.a!, d: decided.d as RawQuestion['d'] }
     kept++
+  }
+
+  // Decisions cached before a rule existed would otherwise walk straight back
+  // in, so the audit gets the last word on everything entering the bank.
+  if (RULES.some((r) => r.test(final.q, final.a))) {
+    removed++
+    continue
   }
 
   const key = normalizeText(final.q)

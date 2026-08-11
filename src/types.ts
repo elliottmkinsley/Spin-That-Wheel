@@ -33,6 +33,14 @@ export interface Player {
   score: number
 }
 
+export type Verdict = 'right' | 'wrong' | 'skip'
+
+/** One judged question, kept so the round can be replayed on the recap screen. */
+export interface RoundEntry {
+  question: Question
+  verdict: Verdict
+}
+
 export type TimerOption = 60 | 90 | 120
 
 export interface GameSettings {

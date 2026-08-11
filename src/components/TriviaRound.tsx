@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { Question, WheelSlice } from '../types'
+import type { Question, RoundEntry, Verdict, WheelSlice } from '../types'
 import type { QuestionQueue } from '../questions/provider'
 import { sfx, haptic } from '../sfx'
 
@@ -8,12 +8,12 @@ interface Props {
   playerName: string
   slice: WheelSlice
   seconds: number
-  onEnd: (points: number) => void
+  onEnd: (points: number, log: RoundEntry[]) => void
 }
 
 interface FloatMarker {
   id: number
-  kind: 'right' | 'wrong'
+  kind: Verdict
 }
 
 export default function TriviaRound({ queue, playerName, slice, seconds, onEnd }: Props) {
@@ -22,8 +22,10 @@ export default function TriviaRound({ queue, playerName, slice, seconds, onEnd }
   const [remaining, setRemaining] = useState(seconds)
   const [floats, setFloats] = useState<FloatMarker[]>([])
   const [timeUp, setTimeUp] = useState(false)
+  const [log, setLog] = useState<RoundEntry[]>([])
 
   const pointsRef = useRef(0)
+  const logRef = useRef<RoundEntry[]>([])
   const endedRef = useRef(false)
   const startedRef = useRef(false)
   const floatIdRef = useRef(0)
@@ -31,7 +33,7 @@ export default function TriviaRound({ queue, playerName, slice, seconds, onEnd }
   const finish = () => {
     if (endedRef.current) return
     endedRef.current = true
-    onEnd(pointsRef.current)
+    onEnd(pointsRef.current, logRef.current)
   }
   const finishRef = useRef(finish)
   finishRef.current = finish
@@ -58,22 +60,28 @@ export default function TriviaRound({ queue, playerName, slice, seconds, onEnd }
     return () => clearInterval(timer)
   }, [queue, seconds])
 
-  const advance = (gotIt: boolean, skipped = false) => {
-    if (!queue || endedRef.current || timeUp) return
-    if (gotIt) {
+  const advance = (verdict: Verdict) => {
+    if (!queue || !current || endedRef.current || timeUp) return
+
+    if (verdict === 'right') {
       pointsRef.current += 1
       setPoints(pointsRef.current)
       sfx.right()
       haptic(20)
-    } else if (!skipped) {
+    } else if (verdict === 'wrong') {
       sfx.wrong()
       haptic(40)
     }
-    if (!skipped) {
+
+    logRef.current = [...logRef.current, { question: current, verdict }]
+    setLog(logRef.current)
+
+    if (verdict !== 'skip') {
       const id = ++floatIdRef.current
-      setFloats((f) => [...f, { id, kind: gotIt ? 'right' : 'wrong' }])
+      setFloats((f) => [...f, { id, kind: verdict }])
       setTimeout(() => setFloats((f) => f.filter((m) => m.id !== id)), 900)
     }
+
     if (queue.size < 5) queue.topUpFromLocal()
     const next = queue.next()
     if (next) {
@@ -81,6 +89,27 @@ export default function TriviaRound({ queue, playerName, slice, seconds, onEnd }
     } else {
       finish()
     }
+  }
+
+  const undo = () => {
+    if (!queue || endedRef.current || timeUp) return
+    const last = logRef.current[logRef.current.length - 1]
+    if (!last) return
+
+    // The question on screen was never judged, so it goes back to the front of
+    // the line and gets asked again after the correction.
+    if (current) queue.pushFront(current)
+
+    if (last.verdict === 'right') {
+      pointsRef.current -= 1
+      setPoints(pointsRef.current)
+    }
+    logRef.current = logRef.current.slice(0, -1)
+    setLog(logRef.current)
+    setCurrent(last.question)
+    setFloats([])
+    sfx.undo()
+    haptic(30)
   }
 
   if (!queue) {
@@ -96,6 +125,7 @@ export default function TriviaRound({ queue, playerName, slice, seconds, onEnd }
   const urgent = remaining <= 10 && !timeUp
   const qLen = current?.text.length ?? 0
   const qSize = qLen > 150 ? 'q-small' : qLen > 90 ? 'q-medium' : ''
+  const canUndo = log.length > 0 && !timeUp
 
   return (
     <div className="screen trivia-screen">
@@ -113,12 +143,23 @@ export default function TriviaRound({ queue, playerName, slice, seconds, onEnd }
       </div>
 
       <div className="trivia-score">
-        Score this round: <strong key={points} className="score-bump">{points}</strong>
+        <span>
+          Score this round: <strong key={points} className="score-bump">{points}</strong>
+        </span>
         {floats.map((f) => (
           <span key={f.id} className={`float-marker ${f.kind}`}>
             {f.kind === 'right' ? '+1' : '✗'}
           </span>
         ))}
+        <button
+          type="button"
+          className="undo-btn"
+          onClick={undo}
+          disabled={!canUndo}
+          aria-label="Undo last answer"
+        >
+          ↩ Undo
+        </button>
       </div>
 
       {current && (
@@ -138,13 +179,13 @@ export default function TriviaRound({ queue, playerName, slice, seconds, onEnd }
       )}
 
       <div className="judge-buttons">
-        <button type="button" className="btn judge-right" onClick={() => advance(true)}>
+        <button type="button" className="btn judge-right" onClick={() => advance('right')}>
           ✓ Right
         </button>
-        <button type="button" className="btn judge-wrong" onClick={() => advance(false)}>
+        <button type="button" className="btn judge-wrong" onClick={() => advance('wrong')}>
           ✗ Wrong
         </button>
-        <button type="button" className="btn judge-skip" onClick={() => advance(false, true)}>
+        <button type="button" className="btn judge-skip" onClick={() => advance('skip')}>
           → Skip
         </button>
       </div>

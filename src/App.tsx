@@ -100,7 +100,7 @@ function App() {
             playerName={currentPlayer.name}
             slice={state.currentSlice!}
             seconds={state.settings.timerSeconds}
-            onEnd={(points) => dispatch({ type: 'END_ROUND', points })}
+            onEnd={(points, log) => dispatch({ type: 'END_ROUND', points, log })}
           />
         )
 
@@ -110,6 +110,7 @@ function App() {
             playerName={currentPlayer.name}
             points={state.lastRoundPoints}
             total={currentPlayer.score}
+            log={state.lastRoundLog}
             isGameOver={state.slices.length === 0}
             nextPlayerName={nextPlayer?.name ?? ''}
             onNext={() => dispatch({ type: 'NEXT_TURN' })}

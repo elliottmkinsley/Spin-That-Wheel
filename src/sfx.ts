@@ -144,6 +144,11 @@ export const sfx = {
     tone({ freq: 220, duration: 0.16, type: 'sawtooth', volume: 0.035, glide: 150 })
   },
 
+  /** Taking back a mis-tapped verdict: the "right" chime played backwards. */
+  undo() {
+    tone({ freq: 660, duration: 0.1, type: 'triangle', volume: 0.05, glide: 440 })
+  },
+
   /** Time is up. */
   timeUp() {
     tone({ freq: 440, duration: 0.18, type: 'square', volume: 0.05 })
