@@ -512,22 +512,8 @@ h2 {
   filter: drop-shadow(0 3px 5px rgba(0, 0, 0, 0.55));
 }
 
-.flapper {
-  transform-origin: 50% 4%;
-}
-
-.flapper.kick {
-  animation: flapper-kick 0.11s cubic-bezier(0.3, 0, 0.2, 1);
-}
-
-@keyframes flapper-kick {
-  35% {
-    transform: rotate(13deg);
-  }
-  100% {
-    transform: rotate(0);
-  }
-}
+/* The flapper's angle comes from the spring simulation in Wheel.tsx, which
+   sets an SVG rotate() with its own pivot. Nothing here may touch transform. */
 
 .slice,
 .slice-dim {

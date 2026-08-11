@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { WheelSlice } from '../types'
-import { sfx, haptic } from '../sfx'
+import { sfx, haptic, hapticTick } from '../sfx'
 
 interface Props {
   slices: WheelSlice[]
@@ -101,10 +101,60 @@ function layoutLabel(label: string, step: number): Label {
   return best
 }
 
-/** Deceleration curve — fast launch, long satisfying slowdown. */
-function easeOut(t: number): number {
-  return 1 - Math.pow(1 - t, 4)
+/* --- Spin curve --------------------------------------------------------- */
+
+const SPIN_SAMPLES = 900
+/** Fraction of the spin spent winding up to full speed. */
+const LAUNCH = 0.08
+/** How hard drag bleeds the speed away. Higher stops sooner but feels deader. */
+const FRICTION = 1.85
+/** A short back-swing before the throw, the way you'd load up a real wheel. */
+const WINDUP_MS = 240
+const WINDUP_DEG = 12
+
+/**
+ * Position over time, integrated from a velocity profile rather than picked
+ * from a stock easing curve: the wheel is thrown up to speed, then friction
+ * eats it away, leaving the last few pegs to crawl past one at a time.
+ */
+const SPIN_CURVE = (() => {
+  const pos = new Float64Array(SPIN_SAMPLES + 1)
+  let travelled = 0
+  for (let i = 0; i <= SPIN_SAMPLES; i++) {
+    const t = i / SPIN_SAMPLES
+    const s = Math.min(1, t / LAUNCH)
+    const throwSpeed = s * s * (3 - 2 * s)
+    travelled += throwSpeed * Math.pow(1 - t, FRICTION)
+    pos[i] = travelled
+  }
+  for (let i = 0; i <= SPIN_SAMPLES; i++) pos[i] /= travelled
+  return pos
+})()
+
+function spinCurve(t: number): number {
+  const x = Math.max(0, Math.min(1, t)) * SPIN_SAMPLES
+  const i = Math.floor(x)
+  if (i >= SPIN_SAMPLES) return 1
+  return SPIN_CURVE[i] + (SPIN_CURVE[i + 1] - SPIN_CURVE[i]) * (x - i)
 }
+
+/* --- Flapper physics ---------------------------------------------------- */
+
+const PIVOT_Y = -177 // the flapper swings from a boss just outside the rim
+const FLAP_MAX = 17 // how far a peg can shove it, in degrees
+const FLAP_K = 1150 // spring pulling it back to rest
+const FLAP_DAMP = 27 // ...and the damping on that spring
+/** Fraction of the gap between pegs that the flapper spends riding up one. */
+const CONTACT = 0.42
+/** How long the wheel rocks into its detent once the spin proper is over. */
+const SETTLE_MS = 620
+
+/**
+ * A tapered blade hanging from the pivot boss. It reaches past the peg ring at
+ * PEG_R, the way a real prize wheel's flapper lies over the pegs rather than
+ * stopping short of them, so pegs pass underneath and shove it aside.
+ */
+const BLADE = 'M -7.6 -178 L 7.6 -178 L 3.4 -143 A 3.4 3.4 0 0 1 -3.4 -143 Z'
 
 export default function Wheel({ slices, onLanded }: Props) {
   const [spinning, setSpinning] = useState(false)
@@ -114,6 +164,8 @@ export default function Wheel({ slices, onLanded }: Props) {
   const flapperRef = useRef<SVGGElement>(null)
   const rafRef = useRef(0)
   const rotationRef = useRef(0)
+  const flapAngle = useRef(0)
+  const flapVel = useRef(0)
 
   const n = slices.length
   const step = 360 / n
@@ -138,40 +190,121 @@ export default function Wheel({ slices, onLanded }: Props) {
 
     const winner = Math.floor(Math.random() * n)
     const center = winner * step + step / 2
-    const jitter = (Math.random() - 0.5) * step * 0.6
-    const turns = 5 + Math.floor(Math.random() * 3)
+    const jitter = (Math.random() - 0.5) * step * 0.5
+    const turns = 6 + Math.floor(Math.random() * 4)
     const from = rotationRef.current
-    const target = turns * 360 + (360 - center) + jitter
-    const total = target - (from % 360)
-    const duration = 4200 + Math.random() * 800
+    const total = turns * 360 + (360 - center) + jitter - (from % 360)
+    const end = from + total
+    const launchFrom = from - WINDUP_DEG
+    // The wheel rolls a touch past its detent and rocks back into it.
+    const overshoot = step * 0.16
+    const duration = 5400 + Math.random() * 1200
 
     const start = performance.now()
+    let prevTime = start
+    let prevRotation = from
     // Pegs sit on the slice boundaries, so a peg meets the flapper every time
     // the rotation crosses a multiple of the slice angle.
     let lastPeg = Math.floor(from / step)
 
-    const frame = (now: number) => {
-      const t = Math.min(1, (now - start) / duration)
-      const rotation = from + total * easeOut(t)
-      rotationRef.current = rotation
-      if (discRef.current) discRef.current.style.transform = `rotate(${rotation}deg)`
+    /** Spring-damper step for the flapper, shared by the spin and the wind-down. */
+    const relaxFlapper = (dt: number) => {
+      let angle = flapAngle.current
+      let vel = flapVel.current
+      vel += (-FLAP_K * angle - FLAP_DAMP * vel) * dt
+      angle += vel * dt
+      if (angle < 0) {
+        angle = 0
+        vel *= -0.25 // it bounces off the rim stop
+      }
+      flapAngle.current = angle
+      flapVel.current = vel
+    }
 
-      const peg = Math.floor(rotation / step)
-      if (peg !== lastPeg) {
-        // Remaining travel per frame approximates speed; the sound and the
-        // flapper's kick both ease off as the wheel slows.
-        const speed = Math.min(1, (1 - t) ** 1.5 + 0.08)
-        lastPeg = peg
-        sfx.tick(speed)
-        const flapper = flapperRef.current
-        if (flapper) {
-          flapper.classList.remove('kick')
-          void flapper.getBoundingClientRect() // restart the animation
-          flapper.classList.add('kick')
+    /* The simulation tracks deflection as a positive magnitude. On screen the
+       wheel turns clockwise, which carries pegs at the top to the right, and a
+       downward-hanging blade has to rotate negative to be pushed that way. */
+    const drawFlapper = () => {
+      flapperRef.current?.setAttribute(
+        'transform',
+        `rotate(${(-flapAngle.current).toFixed(2)} 0 ${PIVOT_Y})`,
+      )
+    }
+
+    /* After the wheel stops the flapper is still leaning on a peg, so let its
+       spring play out instead of freezing it mid-swing. */
+    const windDown = (now: number) => {
+      const dt = Math.min(0.05, (now - prevTime) / 1000)
+      prevTime = now
+      relaxFlapper(dt)
+      drawFlapper()
+      if (flapAngle.current > 0.05 || Math.abs(flapVel.current) > 0.5) {
+        rafRef.current = requestAnimationFrame(windDown)
+      }
+    }
+
+    const frame = (now: number) => {
+      const dt = Math.min(0.05, (now - prevTime) / 1000)
+      prevTime = now
+      const elapsed = now - start
+
+      let rotation: number
+      let finished = false
+      if (elapsed < WINDUP_MS) {
+        // Load up: a small back-swing before the throw.
+        const s = elapsed / WINDUP_MS
+        rotation = from - WINDUP_DEG * (s * s * (3 - 2 * s))
+      } else if (elapsed < WINDUP_MS + duration) {
+        const t = (elapsed - WINDUP_MS) / duration
+        rotation = launchFrom + (total + WINDUP_DEG + overshoot) * spinCurve(t)
+      } else {
+        const s = Math.min(1, (elapsed - WINDUP_MS - duration) / SETTLE_MS)
+        rotation = end + overshoot * Math.exp(-4.6 * s) * Math.cos(3.2 * Math.PI * s)
+        if (s >= 1) {
+          rotation = end
+          finished = true
         }
       }
 
-      if (t < 1) {
+      rotationRef.current = rotation
+      if (discRef.current) discRef.current.style.transform = `rotate(${rotation}deg)`
+
+      // Actual travel this frame is the wheel's real speed, so the click and
+      // the buzz track momentum instead of guessing from the clock.
+      const pegsThisFrame = Math.abs(rotation - prevRotation) / step
+      prevRotation = rotation
+
+      const peg = Math.floor(rotation / step)
+      if (peg !== lastPeg) {
+        lastPeg = peg
+        const speed = Math.max(0.14, Math.min(1, pegsThisFrame / 1.1))
+        sfx.tick(speed)
+        hapticTick(speed)
+      }
+
+      if (pegsThisFrame >= 1) {
+        // Pegs arrive faster than we can draw them, so the flapper never makes
+        // it back to rest — it rides along the tops in a blur.
+        const held = FLAP_MAX * 0.72
+        flapAngle.current += (held - flapAngle.current) * Math.min(1, dt * 26)
+        flapVel.current = 0
+      } else {
+        const phase = (((rotation / step) % 1) + 1) % 1
+        if (phase < CONTACT) {
+          // Riding up the face of a peg: the peg dictates where the tip is.
+          // The release speed is capped, or a single long frame can fling the
+          // blade far past anything a peg could actually do to it.
+          const target = FLAP_MAX * (phase / CONTACT)
+          const v = dt > 0 ? (target - flapAngle.current) / dt : 0
+          flapVel.current = Math.max(-1400, Math.min(1400, v))
+          flapAngle.current = target
+        } else {
+          relaxFlapper(dt) // slipped off the peg, snapping back
+        }
+      }
+      drawFlapper()
+
+      if (!finished) {
         rafRef.current = requestAnimationFrame(frame)
       } else {
         setSpinning(false)
@@ -179,6 +312,7 @@ export default function Wheel({ slices, onLanded }: Props) {
         sfx.land()
         haptic([20, 60, 30])
         onLanded(slices[winner])
+        rafRef.current = requestAnimationFrame(windDown)
       }
     }
     rafRef.current = requestAnimationFrame(frame)
@@ -308,16 +442,44 @@ export default function Wheel({ slices, onLanded }: Props) {
 
       {/* Flapper and hub stay upright, so they live outside the rotating disc. */}
       <svg className="wheel-overlay" viewBox="-182 -182 364 364" aria-hidden="true">
+        <defs>
+          <linearGradient id="flapperMetal" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0%" stopColor="#b98705" />
+            <stop offset="22%" stopColor="#ffe9a8" />
+            <stop offset="52%" stopColor="#ffc93c" />
+            <stop offset="100%" stopColor="#a86f04" />
+          </linearGradient>
+          <radialGradient id="boss" cx="35%" cy="30%" r="70%">
+            <stop offset="0%" stopColor="#fdfcff" />
+            <stop offset="55%" stopColor="#c3bcd8" />
+            <stop offset="100%" stopColor="#6a6187" />
+          </radialGradient>
+        </defs>
+
+        {/* The blade swings; only this group is rotated by the physics loop. */}
         <g ref={flapperRef} className="flapper">
+          <path d={BLADE} transform="translate(1.8 2.6)" fill="rgba(0,0,0,0.42)" />
           <path
-            d="M 0 -140 L 16 -182 L -16 -182 Z"
-            fill="var(--accent)"
-            stroke="rgba(0,0,0,0.45)"
-            strokeWidth="3"
+            d={BLADE}
+            fill="url(#flapperMetal)"
+            stroke="rgba(52,28,0,0.62)"
+            strokeWidth="1.4"
             strokeLinejoin="round"
           />
-          <path d="M -2 -147 L 7 -176 L -3 -176 Z" fill="rgba(255,255,255,0.5)" />
+          {/* Specular streak down the blade so it reads as polished metal. */}
+          <path d="M -3.4 -176 L -0.4 -176 L -1.3 -146 L -3.4 -146 Z" fill="rgba(255,255,255,0.5)" />
         </g>
+
+        {/* The pivot it hangs from stays put. */}
+        <circle
+          cx="0"
+          cy={PIVOT_Y}
+          r="9"
+          fill="url(#boss)"
+          stroke="rgba(0,0,0,0.5)"
+          strokeWidth="1.8"
+        />
+        <circle cx="0" cy={PIVOT_Y} r="3" fill="rgba(26,21,53,0.75)" />
       </svg>
 
       <button

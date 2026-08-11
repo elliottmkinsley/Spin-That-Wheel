@@ -169,3 +169,22 @@ export function haptic(pattern: number | number[] = 15) {
     /* unsupported */
   }
 }
+
+let lastBuzzAt = 0
+
+/**
+ * One buzz per peg as the wheel turns. Each vibrate() call cancels the one
+ * before it, so requests are spaced out — below about 25ms the motor can't
+ * restart in time and the run of clicks collapses into silence instead of
+ * building into a rumble.
+ */
+export function hapticTick(intensity = 1) {
+  const now = performance.now()
+  if (now - lastBuzzAt < 25) return
+  lastBuzzAt = now
+  try {
+    navigator.vibrate?.(Math.round(7 + intensity * 11))
+  } catch {
+    /* unsupported */
+  }
+}
