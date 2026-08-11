@@ -1,21 +1,23 @@
 /**
- * Sends awkward questions to an LLM to be rewritten short, clear and sayable.
+ * Runs every question past an LLM to be rewritten short and sayable, have its
+ * answer sanity-checked, and have its difficulty re-graded.
  *
- * Works with any OpenAI-compatible endpoint, so it can run on a free tier:
+ * Works against any OpenAI-compatible endpoint:
  *
- *   gemini    (default) 1,000 free requests/day on flash-lite, 250K tokens/min
- *   groq      14,400 free requests/day, but a tight 6K tokens/min
+ *   ollama     local, unlimited, no key — the workhorse for a run this size
+ *   gemini     1,000 free requests/day, best judgement, for the marked pile
+ *   groq       14,400 free requests/day but a tight 6K tokens/min
  *   openrouter free ":free" models
- *   ollama    local, unlimited, no key
  *
- * Questions are sent in batches, every reply is validated against the same
- * rules the auditor enforces, and anything the model can't fix cleanly is
- * dropped rather than trusted. Results are cached, so a run that dies halfway
- * (or hits a daily quota) resumes where it left off.
+ * Every reply is validated against the same rules the auditor enforces, plus a
+ * guard against the model inventing names or numbers that weren't in the
+ * original. Anything it can't fix cleanly is dropped; anything whose answer
+ * looks wrong is set aside for a second pass rather than silently trusted.
+ * Decisions are cached, so a run that dies halfway resumes where it left off.
  *
- *   npm run questions:rewrite -- --dry --limit 40     preview 40 rewrites
- *   npm run questions:rewrite                         fix the whole backlog
- *   npm run questions:rewrite -- --provider groq
+ *   npm run questions:rewrite -- --dry --limit 60      preview
+ *   npm run questions:rewrite                          the whole backlog
+ *   npm run questions:rewrite -- --source review --provider gemini
  */
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync } from 'node:fs'
@@ -24,12 +26,16 @@ import { dirname, join } from 'node:path'
 import { createHash } from 'node:crypto'
 import type { LocalCategory, RawQuestion } from '../src/types'
 import { RULES } from './audit-questions'
+import { normalizeText } from './dedup'
+import type { Candidate } from './harvest-jeopardy'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..')
 const BANK = join(ROOT, 'src', 'data', 'questions.json')
+const HARVEST = join(HERE, 'candidates', 'harvest.json')
 const CACHE_DIR = join(ROOT, '.cache')
 const CACHE = join(CACHE_DIR, 'rewrites.jsonl')
+const REVIEW = join(CACHE_DIR, 'review.json')
 
 /* ---------------------------------------------------------------- config */
 
@@ -45,38 +51,42 @@ interface Provider {
   url: string
   model: string
   keyEnv: string
-  /** Requests per minute allowed by the free tier. */
   rpm: number
+  concurrency: number
 }
 
 const PROVIDERS: Record<string, Provider> = {
+  ollama: {
+    url: 'http://127.0.0.1:11434/v1/chat/completions',
+    model: 'llama3.1:8b',
+    keyEnv: 'OLLAMA_KEY',
+    rpm: 100000,
+    concurrency: 4,
+  },
   gemini: {
     url: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
     model: 'gemini-2.5-flash-lite',
     keyEnv: 'GEMINI_API_KEY',
     rpm: 15,
+    concurrency: 1,
   },
   groq: {
     url: 'https://api.groq.com/openai/v1/chat/completions',
     model: 'llama-3.3-70b-versatile',
     keyEnv: 'GROQ_API_KEY',
     rpm: 25,
+    concurrency: 2,
   },
   openrouter: {
     url: 'https://openrouter.ai/api/v1/chat/completions',
     model: 'meta-llama/llama-3.3-70b-instruct:free',
     keyEnv: 'OPENROUTER_API_KEY',
     rpm: 15,
-  },
-  ollama: {
-    url: 'http://localhost:11434/v1/chat/completions',
-    model: 'llama3.1:8b',
-    keyEnv: 'OLLAMA_KEY',
-    rpm: 600,
+    concurrency: 1,
   },
 }
 
-const providerName = arg('provider', 'gemini')!
+const providerName = arg('provider', 'ollama')!
 const provider = PROVIDERS[providerName]
 if (!provider) {
   console.error(`unknown provider "${providerName}". try: ${Object.keys(PROVIDERS).join(', ')}`)
@@ -87,10 +97,13 @@ const MODEL = arg('model', provider.model)!
 const BATCH = Number(arg('batch', '20'))
 const LIMIT = Number(arg('limit', '0'))
 const RPM = Number(arg('rpm', String(provider.rpm)))
+const CONCURRENCY = Number(arg('concurrency', String(provider.concurrency)))
+const SOURCE = arg('source', 'both')! // bank | harvest | both | review
 const DRY = flag('dry')
+const DEBUG = flag('debug')
+let debugged = false
 const MAX_WORDS = 16
 
-/** Reads .env.local so the key doesn't have to live in the shell. */
 function loadEnv(): void {
   for (const file of ['.env.local', '.env']) {
     const path = join(ROOT, file)
@@ -105,114 +118,235 @@ loadEnv()
 
 const API_KEY = process.env[provider.keyEnv] ?? ''
 if (!API_KEY && providerName !== 'ollama') {
-  console.error(
-    `missing ${provider.keyEnv}.\n` +
-      `Put it in .env.local at the project root:\n\n  ${provider.keyEnv}=your-key-here\n`,
-  )
+  console.error(`missing ${provider.keyEnv}. Put it in .env.local:\n\n  ${provider.keyEnv}=...\n`)
   process.exit(1)
 }
 
 /* ---------------------------------------------------------------- prompt */
 
-const SYSTEM = `You rewrite trivia questions for a party game where one player reads the question out loud and the others answer immediately.
+const SYSTEM = `You clean up trivia questions for a party game. One player reads the question out loud and the others shout answers, so a question only works if it lands the first time it is heard.
 
-Rewrite each question so it is:
-- ONE sentence, ${MAX_WORDS} words or fewer, ending in a question mark
-- instantly clear when heard once, using everyday words
-- easy to say: no tongue-twisters, no obscure abbreviations, no symbols
+For each numbered item you get a QUESTION and its ANSWER. Return four things.
 
-Hard rules:
-- The given answer MUST stay exactly correct for your rewritten question.
-- NEVER include the answer, or an obvious form of it, in the question.
-- Only use facts present in the original question. Never invent details.
-- Keep the proper nouns that identify the subject. Do not add new names, titles or numbers.
-- Spell out abbreviations (U.S. -> United States). Write awkward numbers in words, and round ugly figures.
-- No parentheses, brackets, semicolons, dashes or ellipses.
-- If a question is nonsense, unanswerable, gives away its answer, or cannot be fixed without inventing facts, return "DROP" as its text.
+MOST IMPORTANT: many items are quiz show clues written as STATEMENTS, often
+pointing at the answer with "this" or "these". You must turn every one of them
+into a direct question. Never reply with a statement. Worked examples:
 
-Reply with ONLY a JSON array, no markdown fence:
-[{"id": 1, "q": "rewritten question?"}, {"id": 2, "q": "DROP"}]`
+  CLUE: Angora is made from the fur of this mammal      ANSWER: rabbit
+  -> "Which mammal's fur is used to make angora?"
 
-const buildUser = (items: Job[]): string =>
-  items
-    .map((it, i) => `${i + 1}. Q: ${it.question.q}\n   A: ${it.question.a}`)
-    .join('\n\n')
+  CLUE: River mentioned most often in the Bible         ANSWER: the Jordan
+  -> "Which river is mentioned most often in the Bible?"
+
+  CLUE: Scottish word for lake                          ANSWER: loch
+  -> "What is the Scottish word for a lake?"
+
+  CLUE: In 1868 this man put up London's first traffic signal   ANSWER: J.P. Knight
+  -> "Who put up London's first traffic signal in 1868?"
+
+
+1. "q" — the question, rewritten so it is:
+   - ONE sentence, ${MAX_WORDS} words or fewer, ending in a question mark
+   - instantly clear when heard once, in everyday words
+   - easy to say out loud: no tongue-twisters, no abbreviations, no symbols
+   - self-contained: never "this man" or "it", always name what is being asked
+   Keep the proper nouns that identify the subject. Never add names, titles or
+   numbers that were not in the original. Never include the answer in the question.
+   Spell out abbreviations. Write awkward numbers as words and round ugly figures.
+   No parentheses, brackets, semicolons, dashes or ellipses.
+
+2. "a" — the answer, trimmed to the shortest form a reader can check at a glance.
+   Drop leading "the"/"a", drop explanations, keep it under five words.
+   Do NOT change what the answer actually is. If the given answer is wrong,
+   leave it alone and say so with the verdict below.
+
+3. "d" — how hard it is for ordinary partygoers, NOT for a quiz expert:
+   - "easy"   : most adults would just know it
+     "What color are Smurfs?", "How many legs does a spider have?"
+   - "medium" : a well-read adult, or someone into that topic, would get it
+     "Which planet has the Great Red Spot?", "Who painted the Mona Lisa?"
+   - "hard"   : needs real specialist or obscure knowledge
+     "Which element has atomic number 42?", "Who was Rome's fifth emperor?"
+   Grade honestly against those examples. Most questions are not hard.
+
+4. "v" — your verdict:
+   - "ok"    : the question is clear and the answer is correct
+   - "check" : the answer looks wrong, ambiguous, or does not fit the question
+   - "drop"  : nonsense, unanswerable, or unfixable without inventing facts
+
+Reply with ONLY this JSON object, no markdown fence, one entry per item:
+{"items":[{"id":1,"q":"...","a":"...","d":"easy","v":"ok"}]}`
 
 /* ------------------------------------------------------------ validation */
 
-const COMMON_START = new Set([
-  'what', 'which', 'who', 'whose', 'whom', 'where', 'when', 'why', 'how', 'in', 'name', 'the', 'a',
-  'an', 'this', 'that', 'at', 'on', 'by', 'for', 'from', 'to', 'of', 'during', 'after', 'before',
-])
+const COMMON_WORDS = new Set(
+  ('what which who whose whom where when why how in on at by for from to of a an the and or but ' +
+    'is are was were be been being has have had do does did this that these those it its as with ' +
+    'about into over under after before during through name called known first last many much')
+    .split(' '),
+)
 
-/** Capitalised words and numbers the model added that weren't in the original. */
+/** Abbreviations in the original, as bare letters: "U.S." and "NASA" alike. */
+function abbreviations(original: string): Set<string> {
+  const out = new Set<string>()
+  for (const token of original.split(/\s+/)) {
+    const bare = token.replace(/[^A-Za-z.]/g, '')
+    if (/^(?:[A-Za-z]\.){2,}$/.test(bare)) out.add(bare.replace(/\./g, '').toUpperCase())
+    else if (/^[A-Z]{2,}$/.test(bare)) out.add(bare)
+  }
+  return out
+}
+
+/**
+ * Names and numbers in the rewrite that the original never mentioned. We ask
+ * for abbreviations to be spelled out, so a run of capitalised words whose
+ * initials match an abbreviation in the original counts as expansion rather
+ * than invention: "U.S." earns "United States".
+ */
 function inventedTokens(original: string, rewrite: string): string[] {
   const src = new Set(
     original.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(Boolean),
   )
   const words = rewrite.replace(/[^A-Za-z0-9\s]/g, ' ').split(/\s+/).filter(Boolean)
+  const abbrevs = abbreviations(original)
+
+  const expanded = new Set<number>()
+  for (let i = 0; i < words.length; i++) {
+    if (!/^[A-Z]/.test(words[i])) continue
+    let initials = ''
+    for (let j = i; j < words.length && /^[A-Z]/.test(words[j]); j++) {
+      initials += words[j][0].toUpperCase()
+      if (initials.length >= 2 && abbrevs.has(initials)) {
+        for (let k = i; k <= j; k++) expanded.add(k)
+      }
+    }
+  }
+
   const bad: string[] = []
   for (let i = 0; i < words.length; i++) {
     const w = words[i]
     const lower = w.toLowerCase()
-    if (i === 0 || COMMON_START.has(lower)) continue
-    const isName = /^[A-Z]/.test(w)
-    const isNumber = /^\d+$/.test(w)
-    if (!isName && !isNumber) continue
+    if (i === 0 || COMMON_WORDS.has(lower) || expanded.has(i)) continue
+    if (!/^[A-Z]/.test(w) && !/^\d+$/.test(w)) continue
     if (!src.has(lower)) bad.push(w)
   }
   return bad
 }
 
-interface Rejection {
-  ok: false
-  reason: string
+/** True when the model only tightened the answer rather than replacing it. */
+function answerPreserved(before: string, after: string): boolean {
+  const norm = (s: string) =>
+    s.toLowerCase().replace(/^(the|a|an)\s+/, '').replace(/[^a-z0-9 ]/g, '').trim()
+  const b = norm(before)
+  const a = norm(after)
+  return a === b || b.includes(a) || a.includes(b)
 }
-type Check = { ok: true } | Rejection
 
-function validate(original: RawQuestion, rewrite: string): Check {
-  if (rewrite === 'DROP') return { ok: false, reason: 'model-drop' }
-  if (!rewrite.trim()) return { ok: false, reason: 'empty' }
-  if (!rewrite.trimEnd().endsWith('?')) return { ok: false, reason: 'no-question-mark' }
-  if (rewrite.split(/\s+/).length > MAX_WORDS) return { ok: false, reason: 'too-long' }
+/**
+ * The audit's answer-in-question rule matches whole words, so it misses
+ * "What sport does Rocky Balboa box?" giving away "Boxing". Comparing stems
+ * catches the inflected forms a rewrite is most likely to slip in.
+ */
+const stem = (w: string): string => w.replace(/(ings|ing|ers|er|ed|es|s)$/, '')
 
-  for (const rule of RULES) {
-    if (rule.test(rewrite, original.a)) return { ok: false, reason: `rule:${rule.id}` }
+function leaksAnswer(question: string, answer: string): boolean {
+  const split = (s: string) =>
+    s.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(Boolean)
+  const qWords = split(question).map(stem)
+
+  /* "Which desert is in Arizona?" naming the Painted Desert is not a giveaway:
+     a noun sitting right after the interrogative is the category being asked
+     for, not the answer being handed over. */
+  const asksFor = new Set<string>()
+  for (let i = 0; i < qWords.length - 1; i++) {
+    if (qWords[i] === 'which' || qWords[i] === 'what') {
+      asksFor.add(qWords[i + 1])
+      if (qWords[i + 2]) asksFor.add(qWords[i + 2])
+    }
   }
 
-  const invented = inventedTokens(original.q, rewrite)
+  const qStems = new Set(qWords.filter((w) => w.length >= 3))
+  for (const word of split(answer)) {
+    if (COMMON_WORDS.has(word)) continue
+    const s = stem(word)
+    if (s.length >= 3 && qStems.has(s) && !asksFor.has(s)) return true
+  }
+  return false
+}
+
+interface Reply {
+  id: number
+  q: string
+  a: string
+  d: string
+  v: string
+}
+
+type Check = { ok: true; q: string; a: string; d: RawQuestion['d'] } | { ok: false; reason: string }
+
+function validate(original: RawQuestion, row: Reply): Check {
+  const verdict = String(row.v || '').toLowerCase()
+  if (verdict === 'drop') return { ok: false, reason: 'model-drop' }
+  if (verdict === 'check') return { ok: false, reason: 'needs-review' }
+
+  const d = String(row.d || '').toLowerCase()
+  let q = String(row.q || '').trim()
+  let a = String(row.a || '').trim()
+
+  if (!q || !a) return { ok: false, reason: 'empty' }
+  // A dropped question mark on an otherwise proper question isn't worth losing.
+  if (!q.endsWith('?') && /^(what|which|who|whose|whom|where|when|why|how)\b/i.test(q)) {
+    q = `${q.replace(/[.!,;:]+$/, '')}?`
+  }
+  if (!q.endsWith('?')) return { ok: false, reason: 'no-question-mark' }
+  if (q.split(/\s+/).length > MAX_WORDS) return { ok: false, reason: 'too-long' }
+  if (d !== 'easy' && d !== 'medium' && d !== 'hard') return { ok: false, reason: 'bad-difficulty' }
+
+  // A reworded answer is not worth discarding a good rewrite over: keep the
+  // original wording, which is the one we know is right, and judge against it.
+  if (!answerPreserved(original.a, a)) a = original.a
+
+  for (const rule of RULES) {
+    if (rule.test(q, a)) return { ok: false, reason: `rule:${rule.id}` }
+  }
+  if (leaksAnswer(q, a)) return { ok: false, reason: 'leaks-answer' }
+  const invented = inventedTokens(original.q, q)
   if (invented.length) return { ok: false, reason: `invented:${invented.slice(0, 2).join(',')}` }
 
-  return { ok: true }
+  return { ok: true, q, a, d: d as RawQuestion['d'] }
 }
 
 /* ----------------------------------------------------------------- cache */
 
 interface CacheRow {
   key: string
-  q: string | null
+  q?: string
+  a?: string
+  d?: string
+  /** Set when the item should be dropped or sent for review. */
+  fail?: string
 }
 
-const cache = new Map<string, string | null>()
+const cache = new Map<string, CacheRow>()
 if (existsSync(CACHE)) {
   for (const line of readFileSync(CACHE, 'utf8').split('\n')) {
     if (!line.trim()) continue
     try {
       const row = JSON.parse(line) as CacheRow
-      cache.set(row.key, row.q)
+      cache.set(row.key, row)
     } catch {
-      /* skip a torn line from an interrupted write */
+      /* a torn line from an interrupted write */
     }
   }
 }
 
-const keyOf = (q: RawQuestion): string =>
+const keyOf = (q: { q: string; a: string }): string =>
   createHash('sha1').update(`${q.q}|${q.a}`).digest('hex').slice(0, 16)
 
-function remember(key: string, q: string | null): void {
-  cache.set(key, q)
+function remember(row: CacheRow): void {
+  cache.set(row.key, row)
   if (!existsSync(CACHE_DIR)) mkdirSync(CACHE_DIR, { recursive: true })
-  appendFileSync(CACHE, `${JSON.stringify({ key, q } satisfies CacheRow)}\n`)
+  appendFileSync(CACHE, `${JSON.stringify(row)}\n`)
 }
 
 /* ------------------------------------------------------------------ http */
@@ -224,161 +358,318 @@ async function chat(messages: { role: string; content: string }[]): Promise<stri
   if (API_KEY) headers.Authorization = `Bearer ${API_KEY}`
 
   for (let attempt = 0; attempt < 5; attempt++) {
-    const res = await fetch(provider.url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ model: MODEL, messages, temperature: 0.3 }),
-    })
-
-    if (res.status === 429 || res.status >= 500) {
-      const wait = Number(res.headers.get('retry-after')) * 1000 || 2000 * 2 ** attempt
-      const body = await res.text()
-      if (/quota|daily|per day/i.test(body) && res.status === 429 && wait > 60_000) {
-        throw new Error(`DAILY_QUOTA ${body.slice(0, 200)}`)
-      }
-      console.log(`  rate limited (${res.status}), waiting ${Math.round(wait / 1000)}s`)
-      await sleep(wait)
+    let res: Response
+    try {
+      res = await fetch(provider.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model: MODEL,
+          messages,
+          temperature: 0.2,
+          // Small local models drift out of JSON without this. The parser
+          // still scans for the array, so a wrapper object is harmless.
+          response_format: { type: 'json_object' },
+        }),
+      })
+    } catch (err) {
+      if (attempt === 4) throw err
+      await sleep(2000 * 2 ** attempt)
       continue
     }
 
-    if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 300)}`)
+    if (res.status === 429 || res.status >= 500) {
+      const body = await res.text()
+      const wait = Number(res.headers.get('retry-after')) * 1000 || 2000 * 2 ** attempt
+      if (res.status === 429 && /quota|per day|daily/i.test(body) && wait > 60_000) {
+        throw new Error(`DAILY_QUOTA ${body.slice(0, 160)}`)
+      }
+      await sleep(wait)
+      continue
+    }
+    if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 200)}`)
 
-    const json = (await res.json()) as { choices: { message: { content: string } }[] }
+    const json = (await res.json()) as { choices?: { message?: { content?: string } }[] }
     return json.choices?.[0]?.message?.content ?? ''
   }
   throw new Error('gave up after 5 attempts')
 }
 
-function parseReply(raw: string): Map<number, string> {
-  const out = new Map<number, string>()
-  const text = raw.replace(/^```(?:json)?/gm, '').replace(/```$/gm, '').trim()
+function parseReply(raw: string): Map<number, Reply> {
+  const out = new Map<number, Reply>()
+  const text = raw.replace(/```(?:json)?/g, '').trim()
   const start = text.indexOf('[')
   const end = text.lastIndexOf(']')
   if (start < 0 || end < 0) return out
   try {
-    const rows = JSON.parse(text.slice(start, end + 1)) as { id: number; q: string }[]
-    for (const row of rows) if (typeof row?.id === 'number' && typeof row?.q === 'string') {
-      out.set(row.id, row.q.trim())
+    for (const row of JSON.parse(text.slice(start, end + 1)) as Reply[]) {
+      if (row && typeof row.id === 'number') out.set(row.id, row)
     }
   } catch {
-    /* a malformed batch just falls through as zero rewrites */
+    /* a malformed batch just yields nothing and gets retried later */
   }
   return out
 }
 
-/* ------------------------------------------------------------------ main */
+/* ------------------------------------------------------------------ jobs */
 
 interface Job {
-  cat: string
-  index: number
   question: RawQuestion
+  cat: string
   key: string
+  /** On a retry, what was wrong with the previous attempt. */
+  problem?: string
+}
+
+/**
+ * Failures that say the rewrite was clumsy, not that the question is bad. A
+ * first attempt that ran long or piled up clauses usually comes back fine when
+ * the model is told what it got wrong, so these earn a second chance.
+ */
+const RETRYABLE = new Set([
+  'too-long',
+  'no-question-mark',
+  'empty',
+  'leaks-answer',
+  'rule:too-long',
+  'rule:multi-clause',
+  'rule:big-number',
+  'rule:long-word',
+  'rule:answer-long',
+  'rule:answer-hedged',
+  'rule:dotted-initials',
+  'rule:title-case',
+  'rule:double-punct',
+  'rule:stray-punctuation',
+  'rule:missing-apostrophe',
+  'rule:unpronounceable',
+  'rule:lowercase-start',
+  'rule:dangling-pronoun',
+  'rule:non-ascii',
+  'rule:brackets',
+  'rule:unbalanced-quotes',
+])
+
+/** Plain-English guidance for the model, keyed off the rule that tripped. */
+const ADVICE: Record<string, string> = {
+  'too-long': 'far too long, cut it right down',
+  'rule:too-long': 'far too long, cut it right down',
+  'rule:multi-clause': 'too many clauses, use one clause and no commas',
+  'rule:big-number': 'write the number in words or round it',
+  'rule:long-word': 'replace the long word with a simpler one',
+  'rule:answer-long': 'shorten the answer to a couple of words',
+  'rule:answer-hedged': 'give one definite answer, no hedging',
+  'rule:dotted-initials': 'spell the initials out as a name or drop them',
+  'rule:title-case': 'use normal sentence capitals',
+  'rule:unpronounceable': 'hard to say out loud, use plainer words',
+  'leaks-answer': 'it gave the answer away, remove that word',
+  'no-question-mark': 'it was a statement, ask it as a question',
 }
 
 const bank = JSON.parse(readFileSync(BANK, 'utf8')) as { categories: LocalCategory[] }
 
 const jobs: Job[] = []
-for (const cat of bank.categories) {
-  cat.questions.forEach((question, index) => {
-    const broken = RULES.some((r) => r.test(question.q, question.a))
-    if (broken) jobs.push({ cat: cat.id, index, question, key: keyOf(question) })
-  })
+if (SOURCE === 'bank' || SOURCE === 'both' || SOURCE === 'retry') {
+  for (const cat of bank.categories) {
+    for (const question of cat.questions) jobs.push({ question, cat: cat.id, key: keyOf(question) })
+  }
+}
+if (SOURCE === 'harvest' || SOURCE === 'both' || SOURCE === 'retry') {
+  if (!existsSync(HARVEST)) {
+    console.error(`missing ${HARVEST} — run npm run questions:harvest first`)
+    process.exit(1)
+  }
+  for (const c of JSON.parse(readFileSync(HARVEST, 'utf8')) as Candidate[]) {
+    const question: RawQuestion = { q: c.q, a: c.a, d: c.d }
+    jobs.push({ question, cat: c.cat, key: keyOf(question) })
+  }
+}
+if (SOURCE === 'review') {
+  if (!existsSync(REVIEW)) {
+    console.error(`missing ${REVIEW} — nothing marked for review yet`)
+    process.exit(1)
+  }
+  for (const j of JSON.parse(readFileSync(REVIEW, 'utf8')) as Job[]) {
+    jobs.push({ ...j, key: keyOf(j.question) })
+  }
 }
 
-const pending = jobs.filter((j) => !cache.has(j.key))
+/* Give the clumsy rewrites one more go, telling the model what went wrong.
+   The fresh decision is appended later and wins, since the loader keeps the
+   last entry for a key. */
+const requeued: Job[] = []
+if (SOURCE === 'retry') {
+  for (const job of jobs) {
+    const decided = cache.get(job.key)
+    if (!decided?.fail || !RETRYABLE.has(decided.fail)) continue
+    job.problem = ADVICE[decided.fail] ?? decided.fail.replace(/^rule:/, '').replace(/-/g, ' ')
+    cache.delete(job.key)
+    requeued.push(job)
+  }
+  console.log(`retrying ${requeued.length} rewrites that failed on style`)
+}
+
+/* A retry only revisits the failures. Everything else is loaded purely so the
+   rebuild at the end still sees the whole bank; re-running questions that
+   already passed would just risk spoiling them. */
+const pending = SOURCE === 'retry' ? requeued : jobs.filter((j) => !cache.has(j.key))
 const todo = LIMIT ? pending.slice(0, LIMIT) : pending
 
 console.log(
-  `${jobs.length} questions need work | ${jobs.length - pending.length} already cached | ` +
-    `rewriting ${todo.length} via ${providerName}/${MODEL}`,
+  `${jobs.length} questions in scope | ${jobs.length - pending.length} already decided | ` +
+    `sending ${todo.length} to ${providerName}/${MODEL} (batch ${BATCH}, ${CONCURRENCY} in flight)`,
 )
 
-const stats = { ok: 0, dropped: 0 }
+const stats = { ok: 0, dropped: 0, review: 0 }
 const reasons = new Map<string, number>()
 const samples: string[] = []
+const reviewQueue: Job[] = []
+const started = Date.now()
+let processed = 0
+let quotaHit = false
+
+const batches: Job[][] = []
+for (let i = 0; i < todo.length; i += BATCH) batches.push(todo.slice(i, i + BATCH))
+
 const interval = 60_000 / RPM
+let nextSlot = Date.now()
 
-for (let i = 0; i < todo.length; i += BATCH) {
-  const batch = todo.slice(i, i + BATCH)
-  const started = Date.now()
+async function runBatch(batch: Job[]): Promise<void> {
+  const wait = nextSlot - Date.now()
+  nextSlot = Math.max(Date.now(), nextSlot) + interval
+  if (wait > 0) await sleep(wait)
 
-  let reply: Map<number, string>
+  let reply: Map<number, Reply>
   try {
-    reply = parseReply(
-      await chat([
-        { role: 'system', content: SYSTEM },
-        { role: 'user', content: buildUser(batch) },
-      ]),
-    )
-  } catch (err) {
-    const msg = String(err)
-    if (msg.includes('DAILY_QUOTA')) {
-      console.log('\nhit the daily free quota — progress is cached, rerun tomorrow to continue')
-      break
+    const raw = await chat([
+      { role: 'system', content: SYSTEM },
+      {
+        role: 'user',
+        content: batch
+          .map(
+            (j, i) =>
+              `${i + 1}. QUESTION: ${j.question.q}\n   ANSWER: ${j.question.a}` +
+              (j.problem ? `\n   YOUR LAST TRY WAS REJECTED: ${j.problem}` : ''),
+          )
+          .join('\n\n'),
+      },
+    ])
+    if (DEBUG && !debugged) {
+      debugged = true
+      console.log(`\n--- raw reply ---\n${raw}\n--- end ---\n`)
     }
-    console.log(`  batch failed: ${msg.slice(0, 160)}`)
-    continue
+    reply = parseReply(raw)
+  } catch (err) {
+    if (String(err).includes('DAILY_QUOTA')) quotaHit = true
+    else reasons.set('request-failed', (reasons.get('request-failed') ?? 0) + 1)
+    return
   }
 
-  batch.forEach((job, n) => {
-    const text = reply.get(n + 1)
-    if (text === undefined) {
+  for (const [n, job] of batch.entries()) {
+    const row = reply.get(n + 1)
+    if (!row) {
       reasons.set('no-reply', (reasons.get('no-reply') ?? 0) + 1)
-      return // leave uncached so a later run retries it
+      continue // left uncached so a later run retries it
     }
-    const check = validate(job.question, text)
+    const check = validate(job.question, row)
     if (check.ok) {
       stats.ok++
-      if (samples.length < 30) samples.push(`  ${job.question.q}\n   -> ${text}`)
-      remember(job.key, text)
+      if (samples.length < 25 && (DRY || Math.random() < 0.02)) {
+        samples.push(`  ${job.question.q}\n   -> [${check.d}] ${check.q}\n      = ${check.a}`)
+      }
+      remember({ key: job.key, q: check.q, a: check.a, d: check.d })
+    } else if (check.reason === 'needs-review') {
+      stats.review++
+      reviewQueue.push(job)
+      remember({ key: job.key, fail: 'review' })
     } else {
       stats.dropped++
       reasons.set(check.reason, (reasons.get(check.reason) ?? 0) + 1)
-      remember(job.key, null)
+      remember({ key: job.key, fail: check.reason })
     }
-  })
+  }
 
-  const done = Math.min(i + BATCH, todo.length)
-  process.stdout.write(`\r  ${done}/${todo.length}  kept ${stats.ok}  dropped ${stats.dropped}   `)
-
-  const elapsed = Date.now() - started
-  if (elapsed < interval && done < todo.length) await sleep(interval - elapsed)
+  processed += batch.length
+  const rate = processed / ((Date.now() - started) / 1000)
+  const left = todo.length - processed
+  const eta = rate > 0 ? Math.round(left / rate / 60) : 0
+  process.stdout.write(
+    `\r  ${processed}/${todo.length}  kept ${stats.ok}  review ${stats.review}  ` +
+      `dropped ${stats.dropped}  ${rate.toFixed(1)}/s  eta ${eta}m    `,
+  )
 }
 
+/* A small pool of in-flight batches; Ollama serves several at once. */
+let cursor = 0
+await Promise.all(
+  Array.from({ length: Math.min(CONCURRENCY, batches.length) }, async () => {
+    while (cursor < batches.length && !quotaHit) await runBatch(batches[cursor++])
+  }),
+)
+
 console.log('\n')
+if (quotaHit) console.log('hit the daily quota — progress is cached, rerun to continue\n')
 if (samples.length) console.log(`samples:\n${samples.join('\n')}\n`)
 if (reasons.size) {
   console.log('rejections:')
-  for (const [r, n] of [...reasons].sort((a, b) => b[1] - a[1])) console.log(`  ${r.padEnd(24)} ${n}`)
+  for (const [r, n] of [...reasons].sort((a, b) => b[1] - a[1])) console.log(`  ${r.padEnd(22)} ${n}`)
 }
 
-/* Apply every cached decision, including ones from earlier runs. */
-let applied = 0
+/* ----------------------------------------------------------------- apply */
+
+if (reviewQueue.length) {
+  if (!existsSync(CACHE_DIR)) mkdirSync(CACHE_DIR, { recursive: true })
+  const existing: Job[] = existsSync(REVIEW) ? JSON.parse(readFileSync(REVIEW, 'utf8')) : []
+  const merged = [...existing, ...reviewQueue]
+  writeFileSync(REVIEW, JSON.stringify(merged, null, 1))
+  console.log(`\n${merged.length} questions waiting in ${REVIEW}`)
+}
+
+/* Rebuild every category from the cached decisions. */
+const byCategory = new Map<string, LocalCategory>()
+for (const cat of bank.categories) byCategory.set(cat.id, { ...cat, questions: [] })
+
+const seen = new Set<string>()
+let kept = 0
 let removed = 0
-for (const cat of bank.categories) {
-  const kept: RawQuestion[] = []
-  for (const question of cat.questions) {
-    const key = keyOf(question)
-    if (!cache.has(key)) {
-      kept.push(question)
-      continue
-    }
-    const rewrite = cache.get(key)
-    if (rewrite === null) {
+for (const job of jobs) {
+  const decided = cache.get(job.key)
+  const cat = byCategory.get(job.cat)
+  if (!cat) continue
+
+  let final: RawQuestion
+  if (!decided) {
+    // A requeued job with no fresh decision never got its retry, so it keeps
+    // the rejection it already had rather than falling back to raw clue text.
+    if (job.problem) {
       removed++
       continue
     }
-    applied++
-    kept.push({ ...question, q: rewrite! })
+    final = job.question // not looked at yet; leave it as it is
+  } else if (decided.fail) {
+    removed++
+    continue
+  } else {
+    final = { q: decided.q!, a: decided.a!, d: decided.d as RawQuestion['d'] }
+    kept++
   }
-  cat.questions = kept
+
+  const key = normalizeText(final.q)
+  if (seen.has(key)) continue
+  seen.add(key)
+  cat.questions.push(final)
 }
 
+bank.categories = [...byCategory.values()]
 const total = bank.categories.reduce((n, c) => n + c.questions.length, 0)
-console.log(`\nrewrote ${applied}, dropped ${removed}, bank now ${total}`)
+const diff = { easy: 0, medium: 0, hard: 0 }
+for (const c of bank.categories) for (const q of c.questions) diff[q.d]++
+
+console.log(`\nrewrote ${kept}, dropped ${removed}, bank now ${total}`)
+console.log(`difficulty: easy ${diff.easy}, medium ${diff.medium}, hard ${diff.hard}`)
 
 if (DRY) {
-  console.log('(--dry: bank not written; rewrites are cached so a real run is instant)')
+  console.log('(--dry: bank not written; decisions are cached so a real run is instant)')
 } else {
   writeFileSync(BANK, JSON.stringify(bank, null, 2))
   console.log(`wrote ${BANK}`)

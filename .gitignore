@@ -12,9 +12,11 @@ dist
 dist-ssr
 *.local
 
-# Resumable LLM rewrite cache and downloaded source dumps
+# Resumable LLM rewrite cache, downloaded source dumps and the candidate pool
+# they get harvested into. All are rebuildable and far too big to track.
 .cache
 scripts/jeopardy
+scripts/candidates
 
 # Editor directories and files
 .vscode/*

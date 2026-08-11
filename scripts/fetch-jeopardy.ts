@@ -51,21 +51,21 @@ const GAP_TARGETS: Record<string, number> = {
 }
 
 /** Categories whose gimmick doesn't survive being read aloud. */
-const DENY_CATEGORY =
+export const DENY_CATEGORY =
   /"|BEFORE & AFTER|BEFORE AND AFTER|ANAGRAM|RHYME|SPELL|CROSSWORD|HOMOPHONE|HIDDEN|SCRAMBLE|COMMON BOND|IN COMMON|STARTS WITH|START WITH|ENDS? (WITH|IN)|ADD A |DROP A |MISSING|SOUNDS LIKE|ALSO A |ALLITERAT|\d-LETTER|LETTER PERFECT|POTENT POTABLES ONLY KIDDING NEVER|JEOPORTMANTEAU|STUPID ANSWERS|SAY THE|FILL IN THE|QUASI|GOES BOTH WAYS|FIRST & LAST|LAST & FIRST/i
 
 /** Clues that reference something you can't see/hear in a phone game. */
-const DENY_CLUE =
+export const DENY_CLUE =
   /seen here|heard here|shown here|pictured|depicted|this clue|clue crew|the following|audio|video|monitor|on screen|onscreen|<a |https?:|www\.|\.jpg|\.png|\.mp[34]/i
 
-interface Rule {
+export interface Rule {
   re: RegExp
   cat: string
 }
 
 // Order matters: first match wins. Matched against the Jeopardy category
 // title (uppercase in the dataset).
-const CATEGORY_RULES: Rule[] = [
+export const CATEGORY_RULES: Rule[] = [
   { re: /HARRY POTTER|HOGWARTS/i, cat: 'wizarding-world' },
   { re: /STAR WARS/i, cat: 'star-wars' },
   { re: /STAR TREK|SCI-?FI|SCIENCE FICTION/i, cat: 'sci-fi' },
@@ -146,7 +146,7 @@ const CATEGORY_RULES: Rule[] = [
 
 // Fallback: matched against the clue text itself when the category title
 // didn't route anywhere.
-const TEXT_RULES: Rule[] = [
+export const TEXT_RULES: Rule[] = [
   { re: /capital (city )?of/i, cat: 'capital-cities' },
   { re: /\bflag\b/i, cat: 'flags-countries' },
   { re: /chemical (symbol|element)|atomic number|periodic table/i, cat: 'chemistry' },
@@ -177,7 +177,7 @@ const TEXT_RULES: Rule[] = [
   { re: /\b200\d\b/, cat: '2000s-throwback' },
 ]
 
-function clean(text: string): string {
+export function clean(text: string): string {
   return text
     .replace(/<[^>]+>/g, '')
     .replace(/&amp;/g, '&')
@@ -190,7 +190,7 @@ function clean(text: string): string {
     .trim()
 }
 
-function difficulty(round: string, value: number, airDate: string): Difficulty {
+export function difficulty(round: string, value: number, airDate: string): Difficulty {
   if (round === '3') return 'hard'
   // Dollar values doubled on 2001-11-26; normalize old shows to the new scale.
   const doubled = airDate < '2001-11-26' ? value * 2 : value
@@ -199,7 +199,7 @@ function difficulty(round: string, value: number, airDate: string): Difficulty {
   return 'hard'
 }
 
-function route(category: string, clue: string): string {
+export function route(category: string, clue: string): string {
   for (const rule of CATEGORY_RULES) {
     if (rule.re.test(category)) return rule.cat
   }
@@ -310,4 +310,6 @@ function main() {
   for (const [cat, n] of sorted) console.log(`  ${cat}: ${n}`)
 }
 
-main()
+// Only runs when invoked directly, so other scripts can import the routing
+// rules without kicking off a harvest.
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main()

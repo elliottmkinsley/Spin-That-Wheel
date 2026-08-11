@@ -12,7 +12,7 @@
 
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import type { LocalCategory, RawQuestion } from '../src/types'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -183,24 +183,27 @@ export const RULES: Rule[] = [
 
 /* ------------------------------------------------------------------ */
 
-const bank = JSON.parse(readFileSync(BANK, 'utf8')) as { categories: LocalCategory[] }
-const all: { cat: string; q: RawQuestion }[] = []
-for (const c of bank.categories) for (const q of c.questions) all.push({ cat: c.id, q })
+function report(): void {
+  const bank = JSON.parse(readFileSync(BANK, 'utf8')) as { categories: LocalCategory[] }
+  const all: { cat: string; q: RawQuestion }[] = []
+  for (const c of bank.categories) for (const q of c.questions) all.push({ cat: c.id, q })
 
-const only = process.argv[2]
-if (only) {
-  const rule = RULES.find((r) => r.id === only)
-  if (!rule) {
-    console.error(`unknown rule "${only}". known: ${RULES.map((r) => r.id).join(', ')}`)
-    process.exit(1)
+  const only = process.argv[2]
+  if (only) {
+    const rule = RULES.find((r) => r.id === only)
+    if (!rule) {
+      console.error(`unknown rule "${only}". known: ${RULES.map((r) => r.id).join(', ')}`)
+      process.exit(1)
+    }
+    const hits = all.filter(({ q }) => rule.test(q.q, q.a))
+    console.log(`${rule.id}: ${hits.length} hits — ${rule.why}\n`)
+    for (let i = 0; i < Math.min(25, hits.length); i++) {
+      const pick = hits[Math.floor(Math.random() * hits.length)]
+      console.log(`[${pick.cat}] ${pick.q.q}\n    -> ${pick.q.a}`)
+    }
+    return
   }
-  const hits = all.filter(({ q }) => rule.test(q.q, q.a))
-  console.log(`${rule.id}: ${hits.length} hits — ${rule.why}\n`)
-  for (let i = 0; i < Math.min(25, hits.length); i++) {
-    const pick = hits[Math.floor(Math.random() * hits.length)]
-    console.log(`[${pick.cat}] ${pick.q.q}\n    -> ${pick.q.a}`)
-  }
-} else {
+
   console.log(`bank: ${all.length} questions in ${bank.categories.length} categories\n`)
   const flagged = new Set<RawQuestion>()
   const rows = RULES.map((rule) => {
@@ -223,3 +226,6 @@ if (only) {
   const at = (p: number) => lengths[Math.floor(lengths.length * p)]
   console.log(`words: p50 ${at(0.5)}  p90 ${at(0.9)}  p99 ${at(0.99)}  max ${lengths.at(-1)}`)
 }
+
+// Only runs when invoked directly, so the rules can be imported for reuse.
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) report()
