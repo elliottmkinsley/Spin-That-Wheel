@@ -1,17 +1,19 @@
 # Spin That Wheel 🎡
 
+[Play a round](https://elliottmkinsley.github.io/Spin-That-Wheel/) · [How I built the question bank and wheel](https://github.com/elliottmkinsley/elliottmkinsley/tree/main/projects/trivia)
+
 A pass-the-phone party trivia game. Spin a wheel of random categories, hand the phone to a friend, and answer rapid-fire trivia before the timer runs out.
 
 ## How to play
 
 1. **Setup** — pick the number of players (2-8), enter names in turn order, choose rounds per player (1-5), the trivia timer (1 / 1.5 / 2 minutes), and difficulty (easy / medium / hard).
 2. **Spin** — the wheel has one category slice per turn (players × rounds). The current player spins to get their category, and the slice is removed from the wheel.
-3. **Trivia** — pass the phone to the person across from the player. They read questions out loud (the answer is shown only to them) and tap **Right** (+1 point), **Wrong**, or **Skip**.
+3. **Trivia**. Pass the phone to the reader. They read each question aloud and tap **Right** (+1 point), **Wrong**, or **Skip**. Use **Undo** during the round to correct the last answer. Open the recap after the timer ends to review the questions.
 4. **Repeat** — the wheel shrinks each turn until it's empty, then the final scoreboard crowns the winner.
 
 ## Questions
 
-- **Local bank**: 75 categories with 27,000+ questions tagged by difficulty, stored in `src/data/questions.json`. The game is fully offline — no API calls at runtime. The bank loads as a separate lazy chunk so the app still opens instantly.
+- **Local bank**. The 75 categories contain 77,199 entries tagged by difficulty in `src/data/questions.json`. The browser loads the bank separately from the main interface. After it loads, the game can draw questions without calling a trivia service.
 - **Written to be read out loud**: every question is a real question (median 12 words, 20 max), so the reader never has to untangle a sentence mid-turn. See "Read-aloud pass" below.
 - **No repeats**: every question served is remembered in `localStorage`, so you won't see repeats within a match or across game nights. A category recycles only once it's fully exhausted.
 - **Sources**: hand-written questions, generated fact-table questions (`scripts/generate-questions.ts`), plus bulk imports from [Open Trivia DB](https://opentdb.com), [The Trivia API](https://the-trivia-api.com), [OpenTriviaQA](https://github.com/uberspot/OpenTriviaQA), and the [Jeopardy clue dataset](https://github.com/jwolle1/jeopardy_clue_dataset) (~538k real clues keyword-routed into our categories, with unmatched ones landing in General Knowledge), all passed through the dedup pipeline below.
